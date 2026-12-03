@@ -1,23 +1,22 @@
 // MIDI Clock para Arduino Nano
-// - Encoder: cambia el BPM (con aceleracion)
-// - Boton (pulsacion corta): Start / Stop  (envia 0xFA / 0xFC)
-// - Boton (mantener 0,7 s): modo TAP TEMPO (el numero se ve invertido)
-//       pulsa al ritmo deseado; sale solo tras 3 s sin pulsar
-// - Pantalla: solo el BPM, en grande
+// - Encoder: cambia el BPM en pasos de 0,01 / 0,02 / 0,05 segun la velocidad
+// - Boton (pulsacion corta): Start / Stop (envia 0xFA / 0xFC)
+// - Pantalla: BPM con dos decimales (enteros grandes, decimales mas pequenos)
+// - BPM inicial: 130.00
+// - Reloj calibrado (CAL_PPM)
 //
 // Conexiones:
 //   OLED:    SDA -> A4, SCL -> A5, VCC -> 5V (o 3V3), GND -> GND
 //   Encoder: SW -> D2, CLK -> D3, DT -> D4, GND -> GND
-//   MIDI OUT (DIN): D1 (TX) -> 220 ohm -> pin 5 del DIN
-//                   5V -> 220 ohm -> pin 4 del DIN
+//   MIDI OUT (DIN): TX1 (D1) -> 220 ohm -> pin 5 del DIN
+//                   5V -> 330 ohm -> pin 4 del DIN
 //                   GND -> pin 2 del DIN
-//   IMPORTANTE: desconecta el cable DIN de D1 al subir el sketch.
+//   IMPORTANTE: desconecta el cable DIN de TX1 al subir el sketch.
 //
 // Libreria: SSD1306Ascii (Bill Greiman)
 // Placa: Arduino Nano, Procesador: ATmega328P (Old Bootloader)
 
 #include <Wire.h>
-#include <EEPROM.h>
 #include "SSD1306Ascii.h"
 #include "SSD1306AsciiWire.h"
 
@@ -27,21 +26,30 @@
 //   0 = SSD1306 128x64,  1 = SH1106 128x64,  2 = SSD1306 128x32
 #define OLED_TYPE 0
 
-// Fuente grande de numeros. Si no se ve el punto decimal o los digitos,
-// cambia a: #define BPM_FONT Adafruit5x7  y  #define GLYPH_W 12
-// (y BPM_ROW a 3 en pantallas de 64 px de alto)
+// Fuente de numeros. Si no se ve el punto decimal o los digitos, cambia a:
+//   #define BPM_FONT Adafruit5x7
+//   #define INT_GLYPH_W 12
+//   #define FRAC_GLYPH_W 6
+// (y BPM_ROW a 3 y FRAC_ROW a 4 en pantallas de 64 px de alto)
 #define BPM_FONT lcdnums12x16
-#define GLYPH_W  24            // ancho de cada caracter en pixeles (con 2X)
+#define INT_GLYPH_W  24
+#define FRAC_GLYPH_W 12
 
 #if OLED_TYPE == 2
-  #define BPM_ROW 0
+  #define BPM_ROW  0
+  #define FRAC_ROW 2
 #else
-  #define BPM_ROW 2
+  #define BPM_ROW  2
+  #define FRAC_ROW 4
 #endif
 
-// 1 = envia el clock siempre (el equipo ya sigue el tempo antes del Start)
+// 1 = envia el clock siempre
 // 0 = envia el clock solo mientras esta en marcha
 #define CLOCK_ALWAYS 1
+
+// Calibracion del reloj de la placa, en partes por millon (ppm).
+#define CAL_PPM -1805
+const float CAL_FACTOR = 1.0f + (CAL_PPM) / 1000000.0f;
 
 SSD1306AsciiWire oled;
 
@@ -49,21 +57,12 @@ const byte ENC_SW  = 2;
 const byte ENC_CLK = 3;
 const byte ENC_DT  = 4;
 
-// BPM en decimas (800 = 80.0)
-int bpm10 = 1200;
-const int BPM_MIN10 = 400;
-const int BPM_MAX10 = 2400;
+// BPM en centesimas (13000 = 130.00)
+int bpm100 = 13000;
+const int BPM_MIN100 = 4000;
+const int BPM_MAX100 = 24000;
 
 volatile bool running = false;
-
-// Guardado del ultimo BPM en la EEPROM
-// (se guarda 2 s despues del ultimo cambio, para no gastar la memoria)
-const byte EEPROM_MAGIC = 0xA5;
-const int EEPROM_ADDR_MAGIC = 0;
-const int EEPROM_ADDR_BPM = 1;
-const unsigned long SAVE_DELAY_MS = 2000;
-bool needSave = false;
-unsigned long lastBpmChange = 0;
 
 // ---------- Encoder (por interrupcion, no pierde pasos) ----------
 const int8_t encoderTable[16] = {
@@ -79,10 +78,12 @@ volatile int encPending = 0;
 volatile unsigned long encLastMs = 0;
 volatile bool encFirst = true;
 
+// Pasos en centesimas de BPM.
+// Se mantienen los mismos tiempos de aceleracion del codigo original.
 int getAcceleration(unsigned long elapsed) {
-  if (elapsed < 200) return 5;     // rapido: 0.5 BPM
-  if (elapsed < 440) return 2;     // normal: 0.2 BPM
-  return 1;                        // lento:  0.1 BPM
+  if (elapsed < 200) return 5;  // rapido: 0,05 BPM
+  if (elapsed < 440) return 2;  // normal: 0,02 BPM
+  return 1;                     // lento:  0,01 BPM
 }
 
 ISR(PCINT2_vect) {
@@ -97,10 +98,12 @@ ISR(PCINT2_vect) {
 
   if (encSteps >= 4 || encSteps <= -4) {
     unsigned long now = millis();
+
+    // El primer movimiento tambien es de 0,01 BPM.
     int amount = 1;
     if (!encFirst) amount = getAcceleration(now - encLastMs);
 
-    // Sentido de giro igual que en tu programa del ATtiny
+    // Sentido de giro igual que en tu programa original.
     encPending += (encSteps >= 4) ? -amount : amount;
 
     encSteps = 0;
@@ -122,13 +125,13 @@ void applyTempo() {
   unsigned long ocr;
   byte cs;
 
-  if (bpm10 >= 800) {
+  if (bpm100 >= 8000) {
     // prescaler 8: 0,5 us por tick
-    ocr = (50000000UL + bpm10 / 2) / bpm10 - 1;
+    ocr = (unsigned long)(500000000.0f * CAL_FACTOR / bpm100 + 0.5f) - 1;
     cs = _BV(CS11);
   } else {
     // prescaler 64: 4 us por tick (tempos lentos)
-    ocr = (6250000UL + bpm10 / 2) / bpm10 - 1;
+    ocr = (unsigned long)(62500000.0f * CAL_FACTOR / bpm100 + 0.5f) - 1;
     cs = _BV(CS11) | _BV(CS10);
   }
 
@@ -140,6 +143,8 @@ void applyTempo() {
 }
 
 // ---------- Pantalla ----------
+// Se conserva tapMode en false para mantener intacta la linea
+// original de inversion de pantalla dentro de drawBpm().
 bool tapMode = false;
 bool dirty = true;
 bool forceRedraw = true;
@@ -147,9 +152,10 @@ char shown[8] = {0};
 byte shownLen = 0;
 
 void drawBpm() {
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%d.%d", bpm10 / 10, bpm10 % 10);
+  char buf[10];
+  snprintf(buf, sizeof(buf), "%d.%02d", bpm100 / 100, bpm100 % 100);
   byte len = strlen(buf);
+  byte intLen = len - 3;           // digitos antes del punto
 
   if (len != shownLen) {
     oled.clear();
@@ -163,24 +169,31 @@ void drawBpm() {
 
   oled.setInvertMode(tapMode);
 
-  byte col0 = (128 - len * GLYPH_W) / 2;
+  byte totalW = intLen * INT_GLYPH_W + 3 * FRAC_GLYPH_W;
+  byte col0 = (128 - totalW) / 2;
+
   for (byte i = 0; i < len; i++) {
-    if (buf[i] != shown[i]) {
-      oled.setCursor(col0 + i * GLYPH_W, BPM_ROW);
-      oled.print(buf[i]);
-      shown[i] = buf[i];
+    if (buf[i] == shown[i]) continue;
+
+    if (i < intLen) {
+      oled.set2X();
+      oled.setCursor(col0 + i * INT_GLYPH_W, BPM_ROW);
+    } else {
+      oled.set1X();
+      oled.setCursor(col0 + intLen * INT_GLYPH_W + (i - intLen) * FRAC_GLYPH_W,
+                     FRAC_ROW);
     }
+    oled.print(buf[i]);
+    shown[i] = buf[i];
   }
 }
 
 void setBpm(int value) {
-  value = constrain(value, BPM_MIN10, BPM_MAX10);
-  if (value != bpm10) {
-    bpm10 = value;
+  value = constrain(value, BPM_MIN100, BPM_MAX100);
+  if (value != bpm100) {
+    bpm100 = value;
     applyTempo();
     dirty = true;
-    needSave = true;
-    lastBpmChange = millis();
   }
 }
 
@@ -198,49 +211,9 @@ void toggleRun() {
   interrupts();
 }
 
-// ---------- Tap tempo ----------
-const byte TAPS = 8;
-const unsigned long TAP_GAP_RESET = 2000;   // pausa que reinicia la serie
-const unsigned long TAP_TIMEOUT   = 3000;   // sale del modo tap
-unsigned long tapTimes[TAPS];
-byte tapCount = 0;
-unsigned long lastTapActivity = 0;
-
-void enterTapMode(unsigned long now) {
-  tapMode = true;
-  tapCount = 0;
-  lastTapActivity = now;
-  forceRedraw = true;
-  dirty = true;
-}
-
-void registerTap(unsigned long now) {
-  if (tapCount > 0 && now - tapTimes[tapCount - 1] > TAP_GAP_RESET) {
-    tapCount = 0;
-  }
-  if (tapCount == TAPS) {
-    for (byte i = 0; i < TAPS - 1; i++) tapTimes[i] = tapTimes[i + 1];
-    tapCount = TAPS - 1;
-  }
-  tapTimes[tapCount++] = now;
-  lastTapActivity = now;
-
-  if (tapCount >= 2) {
-    unsigned long span = tapTimes[tapCount - 1] - tapTimes[0];
-    unsigned long n = tapCount - 1;
-    if (span > 0) {
-      setBpm((int)((600000UL * n + span / 2) / span));
-    }
-  }
-}
-
-// ---------- Boton ----------
-const unsigned long LONG_PRESS_MS = 700;
+// ---------- Boton: solo Start / Stop ----------
 bool btnDown = false;
-bool longDone = false;
-bool pressedInTap = false;
 unsigned long btnChange = 0;
-unsigned long pressStart = 0;
 
 void readButton() {
   unsigned long now = millis();
@@ -250,28 +223,10 @@ void readButton() {
     btnDown = down;
     btnChange = now;
 
-    if (down) {
-      pressStart = now;
-      longDone = false;
-      pressedInTap = tapMode;
-      if (tapMode) registerTap(now);          // en modo tap, cada pulso es un tap
-    } else {
-      if (!pressedInTap && !longDone) toggleRun();   // pulsacion corta
+    // Ejecuta Start/Stop al soltar el boton.
+    if (!down) {
+      toggleRun();
     }
-  }
-
-  // Pulsacion larga: entra en modo tap
-  if (btnDown && !longDone && !pressedInTap && now - pressStart >= LONG_PRESS_MS) {
-    longDone = true;
-    enterTapMode(now);
-  }
-
-  // Salida automatica del modo tap
-  if (tapMode && now - lastTapActivity > TAP_TIMEOUT) {
-    tapMode = false;
-    tapCount = 0;
-    forceRedraw = true;
-    dirty = true;
   }
 }
 
@@ -284,13 +239,6 @@ void setup() {
   pinMode(ENC_DT,  INPUT_PULLUP);
 
   encState = (digitalRead(ENC_CLK) << 1) | digitalRead(ENC_DT);
-
-  // Recuperar el ultimo BPM guardado
-  if (EEPROM.read(EEPROM_ADDR_MAGIC) == EEPROM_MAGIC) {
-    int saved;
-    EEPROM.get(EEPROM_ADDR_BPM, saved);
-    if (saved >= BPM_MIN10 && saved <= BPM_MAX10) bpm10 = saved;
-  }
 
   delay(300);                        // la pantalla necesita arrancar
 
@@ -305,7 +253,6 @@ void setup() {
 #endif
 
   oled.setFont(BPM_FONT);
-  oled.set2X();
   oled.clear();
 
   // Interrupciones del encoder (D3 y D4)
@@ -329,16 +276,9 @@ void loop() {
   encPending = 0;
   interrupts();
 
-  if (pending != 0) setBpm(bpm10 + pending);
+  if (pending != 0) setBpm(bpm100 + pending);
 
   readButton();
-
-  // Guardar el BPM cuando lleva 2 s sin cambiar
-  if (needSave && millis() - lastBpmChange > SAVE_DELAY_MS) {
-    needSave = false;
-    EEPROM.update(EEPROM_ADDR_MAGIC, EEPROM_MAGIC);
-    EEPROM.put(EEPROM_ADDR_BPM, bpm10);   // put solo escribe si el valor cambia
-  }
 
   if (dirty) {
     dirty = false;
